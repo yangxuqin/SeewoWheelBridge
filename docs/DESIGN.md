@@ -66,6 +66,8 @@ HwndWrapper[SeewoIwbAssistant.exe;;xxxxxxxx-...]
 
 可选后备 `match_visible_window = true`：如果严格前台/焦点检测失败，但存在一个可见、未最小化且标题/进程匹配的顶层窗口，也视为激活。用于“墨迹板覆盖层从不抢前台”的实现方式。默认关闭。
 
+自动覆盖层后备：即使 `match_visible_window = false`，只要可见的匹配窗口与当前前台窗口存在 owner/父子关系（`GetWindow(GW_OWNER)`、`GetAncestor(GA_ROOTOWNER)`、`GetParent` 链，双向最多 24 层），也视为激活（`via=related-visible`）。希沃墨迹板通常覆盖在 WPS/PowerPoint 幻灯片上，翻页后前台窗口会切到幻灯片窗口，但墨迹板仍是它的 owner/子窗口；没有这条规则时映射会在一次翻页后被 Rust 挂起，表现为“只有第一次滚轮有效”。
+
 ### 事件驱动 + 兜底
 
 - `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)`：前台窗口变化。
@@ -134,6 +136,7 @@ Suspend(true)
 - 状态变化时调用 `Suspend(!activeNow)`。
 - `#HotIf` 中再次检查 `BridgeActive()`，作为 `Suspend` 状态的第二道保险。
 - `Ctrl/Shift/Alt` 任一按下时，`#HotIf` 为假，原始滚轮事件直接放行。
+- 每次 `Suspend` 切换、滚轮映射（含 `A_EventInfo` 增量）和 `Send` 异常都追加到 `ahk.log`，用于区分“Rust 把映射关了”和“AHK 没收到滚轮”。
 
 ### 异常退出保护
 

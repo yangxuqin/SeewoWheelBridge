@@ -92,7 +92,7 @@ fallback_poll_ms = 1000
 | `match_class` | 是否匹配 Win32 类名。WPF 类名通常是 `HwndWrapper[...]`，一般靠标题命中 |
 | `case_insensitive` | 是否不区分大小写 |
 | `require_process` | 是否强制校验目标进程，建议保持 `true` |
-| `match_visible_window` | 可选后备：为 true 时，只要存在可见且未最小化的匹配窗口就启用映射，适合从不抢前台焦点的覆盖层。默认 `false` |
+| `match_visible_window` | 可选后备：为 true 时，只要存在可见且未最小化的匹配窗口就启用映射，适合与前台窗口没有 owner/父子关系的覆盖层。默认 `false`；有 owner/父子关系的墨迹板覆盖层无需开启（见下） |
 | `ahk_path` | AutoHotkey 可执行文件或安装目录；留空自动查找 |
 | `ahk_poll_ms` | AHK 检查 `active.lock` 的间隔，10–1000ms |
 | `send_mode` | AHK SendMode：`Input`、`Event`、`Play`、`InputThenPlay` |
@@ -145,6 +145,8 @@ match_visible_window = true
 ```
 
 这会让“存在可见且未最小化的匹配窗口”也视为激活。代价是只要墨迹板可见就会启用映射，即使焦点在别的程序上。
+
+从 0.1.0 之后开始，还有一种更精确的自动判断：如果墨迹板可见，并且它和当前前台窗口存在 owner/父子关系（例如墨迹板覆盖在 WPS 幻灯片上，幻灯片窗口是墨迹板的 owner），也会保持映射。这样 `match_visible_window = false` 也能覆盖常见的“翻页后前台变成幻灯片窗口，滚轮立刻失效”的情况。诊断输出的 `visible matching windows and owners` 段会显示 `relation=related-to-foreground`。
 
 ## 工作方式
 

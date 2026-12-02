@@ -23,6 +23,9 @@ const MAX_ANCESTORS: usize = 12;
 pub enum MatchVia {
     /// Foreground window, its focused child, or one of their ancestors.
     FocusChain,
+    /// A visible matching window that is owner/parent related to the
+    /// foreground window (the usual Seewo ink board overlay case).
+    RelatedVisible,
     /// A visible matching top-level window (opt-in `match_visible_window`).
     Visible,
 }
@@ -31,6 +34,7 @@ impl MatchVia {
     pub fn label(self) -> &'static str {
         match self {
             Self::FocusChain => "focus-chain",
+            Self::RelatedVisible => "related-visible",
             Self::Visible => "visible-window",
         }
     }
@@ -154,6 +158,21 @@ pub fn find_target(config: &Config) -> Option<TargetMatch> {
         }
     }
 
+    // Seewo's ink board is an owned overlay. When the presentation window
+    // takes the foreground (for example after PgDown flips a slide), the board
+    // stays visible but drops out of the foreground/focus chain. Treat a
+    // visible matching window that is owner/parent related to the foreground as
+    // active, otherwise the wheel mapping is suspended after one scroll.
+    let foreground = unsafe { GetForegroundWindow() };
+    if !foreground.is_null() {
+        if let Some(hwnd) = related_visible_target(config, foreground) {
+            return Some(TargetMatch {
+                hwnd,
+                via: MatchVia::RelatedVisible,
+            });
+        }
+    }
+
     if config.match_visible_window {
         if let Some(hwnd) = visible_target(config) {
             return Some(TargetMatch {
@@ -166,11 +185,71 @@ pub fn find_target(config: &Config) -> Option<TargetMatch> {
     None
 }
 
+fn window_is_visible(hwnd: HWND) -> bool {
+    unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 }
+}
+
+fn related_visible_target(config: &Config, foreground: HWND) -> Option<HWND> {
+    for hwnd in top_level_windows() {
+        if hwnd == foreground || !window_is_visible(hwnd) {
+            continue;
+        }
+        if window_matches(config, hwnd) && windows_related(hwnd, foreground) {
+            return Some(hwnd);
+        }
+    }
+    None
+}
+
+/// True when one window is the parent/owner of the other, directly or through
+/// a short ancestor chain. This is deliberately narrower than
+/// `match_visible_window`: it only keeps the mapping alive for a matching
+/// overlay that belongs to the window the user is actually looking at.
+fn windows_related(a: HWND, b: HWND) -> bool {
+    chain_reaches(a, b) || chain_reaches(b, a)
+}
+
+fn chain_reaches(from: HWND, target: HWND) -> bool {
+    let mut current = from;
+    for _ in 0..(MAX_ANCESTORS * 2) {
+        if current.is_null() {
+            return false;
+        }
+        if current == target {
+            return true;
+        }
+
+        unsafe {
+            let parent = GetParent(current);
+            let owner = GetWindow(current, GW_OWNER);
+            let root = GetAncestor(current, GA_ROOT);
+            let root_owner = GetAncestor(current, GA_ROOTOWNER);
+
+            for next in [parent, owner, root, root_owner] {
+                if !next.is_null() && next == target {
+                    return true;
+                }
+            }
+
+            current = if !parent.is_null() && parent != current {
+                parent
+            } else if !owner.is_null() && owner != current {
+                owner
+            } else if !root_owner.is_null() && root_owner != current {
+                root_owner
+            } else {
+                return false;
+            };
+        }
+    }
+    false
+}
+
 /// Visible, non-minimized top-level window that matches the configured title,
 /// class and process.
 pub fn visible_target(config: &Config) -> Option<HWND> {
     for hwnd in top_level_windows() {
-        if unsafe { IsWindowVisible(hwnd) } == 0 || unsafe { IsIconic(hwnd) } != 0 {
+        if !window_is_visible(hwnd) {
             continue;
         }
         if window_matches(config, hwnd) {
@@ -399,20 +478,15 @@ pub fn diagnose_report(config: &Config) -> String {
     out.push_str("visible matching windows and owners:\n");
     let mut visible = 0usize;
     for hwnd in top_level_windows() {
-        if unsafe { IsWindowVisible(hwnd) } == 0 || unsafe { IsIconic(hwnd) } != 0 {
-            continue;
-        }
-        if !window_matches(config, hwnd) {
+        if !window_is_visible(hwnd) || !window_matches(config, hwnd) {
             continue;
         }
         let owner = unsafe { GetWindow(hwnd, GW_OWNER) };
         let root_owner = unsafe { GetAncestor(hwnd, GA_ROOTOWNER) };
         let relation = if hwnd == foreground {
             "foreground"
-        } else if owner == foreground || root_owner == foreground {
-            "owner-is-foreground"
-        } else if unsafe { GetParent(foreground) } == hwnd {
-            "parent-of-foreground"
+        } else if windows_related(hwnd, foreground) {
+            "related-to-foreground"
         } else {
             "unrelated"
         };
