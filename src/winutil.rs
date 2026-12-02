@@ -1,6 +1,6 @@
 //! Small Win32 helpers shared by the rest of the program.
 
-use std::io;
+use std::io::{self, Write};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, GENERIC_READ, GENERIC_WRITE, HWND, INVALID_HANDLE_VALUE,
@@ -10,7 +10,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AllocConsole, AttachConsole, GetStdHandle, STD_ERROR_HANDLE,
-    STD_OUTPUT_HANDLE, SetConsoleCP, SetConsoleOutputCP, SetStdHandle,
+    STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCP, SetConsoleOutputCP, SetStdHandle,
 };
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::System::Threading::{
@@ -124,6 +124,22 @@ pub fn process_name(pid: u32) -> Option<String> {
     })
 }
 
+/// Best-effort liveness check for a PID. Used by diagnostics to show whether
+/// the bridge/AHK processes referenced by the lock and pid files still exist.
+pub fn process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let _ = CloseHandle(handle);
+        true
+    }
+}
+
 pub fn same_process_name(pid: u32, expected: &str) -> bool {
     match process_name(pid) {
         Some(actual) => actual.eq_ignore_ascii_case(expected),
@@ -131,53 +147,92 @@ pub fn same_process_name(pid: u32, expected: &str) -> bool {
     }
 }
 
+/// How the diagnostic console was obtained.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsoleMode {
+    /// Reused the console of the cmd/PowerShell window that launched us.
+    Parent,
+    /// Allocated a new console window (double-click / Run dialog). The window
+    /// closes as soon as this process exits, so callers should pause first.
+    Allocated,
+}
+
+fn std_handle_is_valid(which: u32) -> bool {
+    let handle = unsafe { GetStdHandle(which) };
+    !handle.is_null() && handle != INVALID_HANDLE_VALUE
+}
+
+fn open_console_device(name: &str) -> windows_sys::Win32::Foundation::HANDLE {
+    let name = to_wide(name);
+    unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    }
+}
+
 /// Attach to the parent console when started from cmd/PowerShell, otherwise
 /// allocate a console. Used by `--diagnose` and `--help`.
 ///
 /// A GUI-subsystem process does not inherit standard handles, so after
-/// attaching we must open `CONOUT$` and install it as stdout/stderr.
-pub fn ensure_console() {
+/// attaching we must open `CONIN$`/`CONOUT$` and install them as stdin/stdout/
+/// stderr. Existing handles (for example `> out.txt`) are kept.
+pub fn ensure_console() -> ConsoleMode {
     unsafe {
-        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+        let attached = AttachConsole(ATTACH_PARENT_PROCESS) != 0;
+        if !attached {
             let _ = AllocConsole();
         }
 
-        // Keep an inherited pipe/file handle (for `> out.txt`); only install
-        // CONOUT$ when the process has no valid stdout handle.
-        let out_valid = {
-            let handle = GetStdHandle(STD_OUTPUT_HANDLE);
-            !handle.is_null() && handle != INVALID_HANDLE_VALUE
-        };
-        let err_valid = {
-            let handle = GetStdHandle(STD_ERROR_HANDLE);
-            !handle.is_null() && handle != INVALID_HANDLE_VALUE
-        };
-
-        if !out_valid || !err_valid {
-            let name = to_wide("CONOUT$");
-            let handle = CreateFileW(
-                name.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                0,
-                std::ptr::null_mut(),
-            );
+        if !std_handle_is_valid(STD_OUTPUT_HANDLE) || !std_handle_is_valid(STD_ERROR_HANDLE) {
+            let handle = open_console_device("CONOUT$");
             if handle != INVALID_HANDLE_VALUE {
-                if !out_valid {
+                if !std_handle_is_valid(STD_OUTPUT_HANDLE) {
                     let _ = SetStdHandle(STD_OUTPUT_HANDLE, handle);
                 }
-                if !err_valid {
+                if !std_handle_is_valid(STD_ERROR_HANDLE) {
                     let _ = SetStdHandle(STD_ERROR_HANDLE, handle);
                 }
+            }
+        }
+
+        if !std_handle_is_valid(STD_INPUT_HANDLE) {
+            let handle = open_console_device("CONIN$");
+            if handle != INVALID_HANDLE_VALUE {
+                let _ = SetStdHandle(STD_INPUT_HANDLE, handle);
             }
         }
 
         // Make Chinese window titles readable in cmd.exe.
         let _ = SetConsoleOutputCP(65001);
         let _ = SetConsoleCP(65001);
+
+        if attached {
+            ConsoleMode::Parent
+        } else {
+            ConsoleMode::Allocated
+        }
     }
+}
+
+/// Keep a self-allocated console window open so the user can read the output.
+/// Consoles inherited from cmd/PowerShell are left alone.
+pub fn pause_before_close(mode: ConsoleMode) {
+    if mode != ConsoleMode::Allocated {
+        return;
+    }
+
+    print!("\n按 Enter 键关闭窗口...");
+    let _ = io::stdout().flush();
+
+    let mut line = String::new();
+    let _ = io::stdin().read_line(&mut line);
 }
 
 pub fn message_box(text: &str, title: &str) {

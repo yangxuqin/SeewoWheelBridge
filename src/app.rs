@@ -185,15 +185,38 @@ impl App {
             return;
         }
 
-        let should_be_active = !self.paused && detect::is_target(&self.config);
+        let found = if self.paused {
+            None
+        } else {
+            detect::find_target(&self.config)
+        };
+        let should_be_active = found.is_some();
         if should_be_active != self.active {
             self.active = should_be_active;
             if self.active {
-                logger::info("MainInkBoardWindow matched; wheel mapping enabled");
+                match found {
+                    Some(hit) => logger::info(&format!(
+                        "MainInkBoardWindow matched (via={}); wheel mapping enabled: {}",
+                        hit.via.label(),
+                        detect::brief(hit.hwnd)
+                    )),
+                    None => logger::info("wheel mapping enabled"),
+                }
+                if let Some(lock_age) = config::file_age(&self.paths.lock) {
+                    logger::info(&format!(
+                        "  active.lock age before refresh: {:.2}s",
+                        lock_age.as_secs_f64()
+                    ));
+                }
                 // Start AHK immediately if it was closed earlier.
                 self.ahk.ensure_running();
             } else {
-                logger::info("MainInkBoardWindow no longer matched; wheel mapping suspended");
+                let foreground =
+                    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+                logger::info(&format!(
+                    "MainInkBoardWindow no longer matched; wheel mapping suspended (foreground: {})",
+                    detect::brief(foreground)
+                ));
             }
         }
 
@@ -738,6 +761,20 @@ pub fn run(autostart_flag: bool) -> Result<(), String> {
     for warning in &outcome.warnings {
         logger::warn(warning);
     }
+    logger::info(&format!(
+        "detect config: title={:?} process={:?} match_title={} match_class={} require_process={} match_visible_window={} case_insensitive={}",
+        outcome.config.window_title,
+        outcome.config.process_name,
+        outcome.config.match_title,
+        outcome.config.match_class,
+        outcome.config.require_process,
+        outcome.config.match_visible_window,
+        outcome.config.case_insensitive,
+    ));
+    logger::info(&format!(
+        "ahk config: send_mode={} ahk_poll_ms={} fallback_poll_ms={}",
+        outcome.config.send_mode, outcome.config.ahk_poll_ms, outcome.config.fallback_poll_ms,
+    ));
 
     let mut autostart_warning = None;
     let autostart_result = if outcome.created {

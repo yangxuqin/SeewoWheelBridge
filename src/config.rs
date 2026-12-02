@@ -296,6 +296,8 @@ pub struct AppPaths {
     pub diagnose_log: PathBuf,
     pub script: PathBuf,
     pub lock: PathBuf,
+    pub ahk_log: PathBuf,
+    pub ahk_pid: PathBuf,
 }
 
 impl AppPaths {
@@ -317,6 +319,8 @@ impl AppPaths {
             diagnose_log: base_dir.join("diagnose.log"),
             script: base_dir.join("wheel.ahk"),
             lock: base_dir.join("active.lock"),
+            ahk_log: base_dir.join("ahk.log"),
+            ahk_pid: base_dir.join("ahk.pid"),
             base_dir,
         }
     }
@@ -324,6 +328,19 @@ impl AppPaths {
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
         fs::create_dir_all(&self.base_dir)
     }
+}
+
+/// Age of a file's modification time, used by diagnostics. Returns `None` when
+/// the file does not exist or its timestamp is in the future.
+pub fn file_age(path: &Path) -> Option<std::time::Duration> {
+    let modified = fs::metadata(path).ok()?.modified().ok()?;
+    std::time::SystemTime::now().duration_since(modified).ok()
+}
+
+/// Read a PID written by one of our pid files.
+pub fn read_pid_file(path: &Path) -> Option<u32> {
+    let text = fs::read_to_string(path).ok()?;
+    text.trim().parse::<u32>().ok()
 }
 
 #[cfg(test)]

@@ -26,58 +26,92 @@ const SCRIPT_TEMPLATE: &str = r#"#Requires AutoHotkey v2.0
 #NoTrayIcon
 
 SendMode("__SEND_MODE__")
+SetKeyDelay(0, 10)
 
 global lockFile := "__LOCK_FILE__"
+global ahkLogFile := "__AHK_LOG__"
 global bridgePid := __BRIDGE_PID__
 
-SetTimer(CheckBridge, __POLL_MS__)
-Suspend(true)
+; Kept deliberately simple: the Rust side owns detection and this file only
+; mirrors the active.lock heartbeat into Suspend state. LogLine records every
+; state change and wheel event so bridge.log/ahk.log can explain failures.
+LogLine(text) {
+    global ahkLogFile
+    try {
+        if (FileExist(ahkLogFile) != "" && FileGetSize(ahkLogFile) > 1048576)
+            FileDelete(ahkLogFile)
+        FileAppend(FormatTime(A_Now, "yyyy-MM-dd HH:mm:ss") . " " . text . "`n", ahkLogFile, "UTF-8")
+    }
+}
+
+LockAgeSeconds() {
+    global lockFile
+    if (FileExist(lockFile) == "")
+        return -1
+    mtime := FileGetTime(lockFile, "M")
+    if (mtime == "")
+        return -1
+    return DateDiff(A_Now, mtime, "Seconds")
+}
+
+LockFresh() {
+    age := LockAgeSeconds()
+    ; Rust refreshes active.lock once per second. A stale timestamp means the
+    ; bridge crashed or is blocked, so do not leave a global wheel hook active.
+    return age >= -4 && age <= 4
+}
 
 BridgeActive() {
     global bridgePid
     return ProcessExist(bridgePid) != 0 && LockFresh()
 }
 
-LockFresh() {
-    global lockFile
-    if (FileExist(lockFile) == "")
-        return false
-    mtime := FileGetTime(lockFile, "M")
-    if (mtime == "")
-        return false
-    ; Rust refreshes active.lock once per second. A stale timestamp means the
-    ; bridge crashed or is blocked, so do not leave a global wheel hook active.
-    return DateDiff(A_Now, mtime, "Seconds") <= 4
-}
-
 CheckBridge() {
-    global lockFile, bridgePid
+    global bridgePid
     static wasActive := false
 
     ; If the Rust process disappears, do not leave a global wheel hook behind.
     if !ProcessExist(bridgePid) {
+        LogLine("bridge pid " . bridgePid . " exited; AHK exiting")
         ExitApp()
     }
 
     activeNow := LockFresh()
     if (activeNow != wasActive) {
+        LogLine((activeNow ? "activate" : "suspend") . " lockAge=" . LockAgeSeconds() . "s suspended=" . (!activeNow))
         Suspend(!activeNow)
         wasActive := activeNow
+    }
+}
+
+WheelToKey(keyName, delta) {
+    try {
+        Send("{" . keyName . "}")
+        LogLine("wheel delta=" . delta . " sent " . keyName)
+    } catch as err {
+        LogLine("send " . keyName . " failed: " . err.Message)
     }
 }
 
 ; Ctrl/Shift/Alt + wheel is passed through so whiteboard zoom/navigation keeps
 ; working. BridgeActive() is a second safety net in case Suspend is stale.
 #HotIf !GetKeyState("Ctrl", "P") && !GetKeyState("Shift", "P") && !GetKeyState("Alt", "P") && BridgeActive()
-WheelUp::Send("{PgUp}")
-WheelDown::Send("{PgDn}")
+WheelUp::WheelToKey("PgUp", A_EventInfo)
+WheelDown::WheelToKey("PgDn", A_EventInfo)
 #HotIf
+
+LogLine("AHK started pid=" . ProcessExist() . " bridgePid=" . bridgePid . " sendMode=" . A_SendMode)
+SetTimer(CheckBridge, __POLL_MS__)
+Suspend(true)
+LogLine("startup suspended; poll=" . __POLL_MS__ . "ms lock=" . lockFile)
 "#;
 
 pub struct AhkManager {
     exe: Option<PathBuf>,
     script_path: PathBuf,
     lock_path: PathBuf,
+    ahk_log_path: PathBuf,
+    ahk_pid_path: PathBuf,
     poll_ms: u32,
     send_mode: String,
     child: Option<Child>,
@@ -99,6 +133,8 @@ impl AhkManager {
             exe,
             script_path: paths.script.clone(),
             lock_path: paths.lock.clone(),
+            ahk_log_path: paths.ahk_log.clone(),
+            ahk_pid_path: paths.ahk_pid.clone(),
             poll_ms: config.ahk_poll_ms,
             send_mode: config.send_mode.clone(),
             child: None,
@@ -172,10 +208,13 @@ impl AhkManager {
         match command.spawn() {
             Ok(child) => {
                 logger::info(&format!(
-                    "AHK started: pid={} exe={}",
+                    "AHK started: pid={} exe={} script={} log={}",
                     child.id(),
-                    exe.display()
+                    exe.display(),
+                    self.script_path.display(),
+                    self.ahk_log_path.display()
                 ));
+                let _ = fs::write(&self.ahk_pid_path, child.id().to_string());
                 self.child = Some(child);
                 self.last_start = Some(Instant::now());
                 self.running = true;
@@ -205,12 +244,14 @@ impl AhkManager {
                 Ok(Some(status)) => {
                     logger::warn(&format!("AHK exited: {status}; will restart if possible"));
                     self.child = None;
+                    self.remove_pid_file();
                     self.running = false;
                     self.failures.push(Instant::now());
                 }
                 Err(err) => {
                     logger::error(&format!("cannot query AHK process: {err}"));
                     self.child = None;
+                    self.remove_pid_file();
                     self.running = false;
                     self.failures.push(Instant::now());
                 }
@@ -259,12 +300,17 @@ impl AhkManager {
         self.stop_child();
     }
 
+    fn remove_pid_file(&self) {
+        let _ = fs::remove_file(&self.ahk_pid_path);
+    }
+
     fn stop_child(&mut self) {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
-            logger::info("AHK stopped");
+            logger::info(&format!("AHK stopped (pid={})", child.id()));
         }
+        self.remove_pid_file();
         self.running = false;
     }
 
@@ -274,9 +320,11 @@ impl AhkManager {
         }
 
         let lock_file = ahk_escape(&self.lock_path);
+        let ahk_log = ahk_escape(&self.ahk_log_path);
         let script = SCRIPT_TEMPLATE
             .replace("__SEND_MODE__", &self.send_mode)
             .replace("__LOCK_FILE__", &lock_file)
+            .replace("__AHK_LOG__", &ahk_log)
             .replace("__BRIDGE_PID__", &std::process::id().to_string())
             .replace("__POLL_MS__", &self.poll_ms.to_string());
 
@@ -286,6 +334,12 @@ impl AhkManager {
         file.write_all(&[0xEF, 0xBB, 0xBF])?;
         file.write_all(script.as_bytes())?;
         file.flush()?;
+        logger::info(&format!(
+            "AHK script written: {} (poll={}ms send_mode={})",
+            self.script_path.display(),
+            self.poll_ms,
+            self.send_mode
+        ));
         Ok(())
     }
 }

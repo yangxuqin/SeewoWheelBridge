@@ -16,6 +16,32 @@ use crate::winutil::{self, format_hwnd};
 
 const MAX_ANCESTORS: usize = 12;
 
+/// How the target window was found. Kept in logs/diagnostics so a brief match
+/// can be told apart from a window that stays visible while another app owns
+/// the foreground.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatchVia {
+    /// Foreground window, its focused child, or one of their ancestors.
+    FocusChain,
+    /// A visible matching top-level window (opt-in `match_visible_window`).
+    Visible,
+}
+
+impl MatchVia {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FocusChain => "focus-chain",
+            Self::Visible => "visible-window",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TargetMatch {
+    pub hwnd: HWND,
+    pub via: MatchVia,
+}
+
 #[derive(Debug, Clone)]
 pub struct WindowInfo {
     pub hwnd: HWND,
@@ -116,27 +142,57 @@ pub fn candidate_windows() -> Vec<HWND> {
     list
 }
 
-pub fn is_target(config: &Config) -> bool {
-    let candidates = candidate_windows();
-    for hwnd in candidates {
+/// Return the first window that should enable the mapping, including how it
+/// was found. `None` means the wheel mapping should be suspended.
+pub fn find_target(config: &Config) -> Option<TargetMatch> {
+    for hwnd in candidate_windows() {
         if window_matches(config, hwnd) {
-            return true;
+            return Some(TargetMatch {
+                hwnd,
+                via: MatchVia::FocusChain,
+            });
         }
     }
 
-    config.match_visible_window && visible_target_exists(config)
+    if config.match_visible_window {
+        if let Some(hwnd) = visible_target(config) {
+            return Some(TargetMatch {
+                hwnd,
+                via: MatchVia::Visible,
+            });
+        }
+    }
+
+    None
 }
 
-fn visible_target_exists(config: &Config) -> bool {
+/// Visible, non-minimized top-level window that matches the configured title,
+/// class and process.
+pub fn visible_target(config: &Config) -> Option<HWND> {
     for hwnd in top_level_windows() {
         if unsafe { IsWindowVisible(hwnd) } == 0 || unsafe { IsIconic(hwnd) } != 0 {
             continue;
         }
         if window_matches(config, hwnd) {
-            return true;
+            return Some(hwnd);
         }
     }
-    false
+    None
+}
+
+/// One-line summary of a window, for change-only logging.
+pub fn brief(hwnd: HWND) -> String {
+    if hwnd.is_null() {
+        return "<none>".to_string();
+    }
+    let info = window_info(hwnd);
+    format!(
+        "hwnd={} pid={} process={} title=\"{}\"",
+        format_hwnd(hwnd),
+        info.pid,
+        info.process,
+        info.title
+    )
 }
 
 fn window_matches(config: &Config, hwnd: HWND) -> bool {
@@ -250,10 +306,17 @@ fn describe(config: &Config, hwnd: HWND, depth: usize) -> String {
 /// Human-readable snapshot used by `--diagnose`.
 pub fn diagnose_report(config: &Config) -> String {
     let mut out = String::new();
-    let target = is_target(config);
+    let target = find_target(config);
 
     let foreground = unsafe { GetForegroundWindow() };
-    out.push_str(&format!("target_active = {target}\n"));
+    match target {
+        Some(found) => out.push_str(&format!(
+            "target_active = true (via={}, {})\n",
+            found.via.label(),
+            brief(found.hwnd)
+        )),
+        None => out.push_str("target_active = false\n"),
+    }
 
     if foreground.is_null() {
         out.push_str("foreground = <none>\n");
@@ -327,6 +390,46 @@ pub fn diagnose_report(config: &Config) -> String {
         }
     }
     if found == 0 {
+        out.push_str("  <none>\n");
+    }
+
+    // The ink board is often an owned overlay: it stays visible while the
+    // presentation window owns the foreground. Print the owner chain so the
+    // diagnose log shows whether that relationship exists on this machine.
+    out.push_str("visible matching windows and owners:\n");
+    let mut visible = 0usize;
+    for hwnd in top_level_windows() {
+        if unsafe { IsWindowVisible(hwnd) } == 0 || unsafe { IsIconic(hwnd) } != 0 {
+            continue;
+        }
+        if !window_matches(config, hwnd) {
+            continue;
+        }
+        let owner = unsafe { GetWindow(hwnd, GW_OWNER) };
+        let root_owner = unsafe { GetAncestor(hwnd, GA_ROOTOWNER) };
+        let relation = if hwnd == foreground {
+            "foreground"
+        } else if owner == foreground || root_owner == foreground {
+            "owner-is-foreground"
+        } else if unsafe { GetParent(foreground) } == hwnd {
+            "parent-of-foreground"
+        } else {
+            "unrelated"
+        };
+        out.push_str(&format!(
+            "  {} owner={} root_owner={} relation={}\n",
+            brief(hwnd),
+            format_hwnd(owner),
+            format_hwnd(root_owner),
+            relation
+        ));
+        visible += 1;
+        if visible >= 10 {
+            out.push_str("  ... (truncated)\n");
+            break;
+        }
+    }
+    if visible == 0 {
         out.push_str("  <none>\n");
     }
 

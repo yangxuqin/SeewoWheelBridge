@@ -109,15 +109,24 @@ fallback_poll_ms = 1000
 ## 诊断
 
 ```powershell
-SeewoWheelBridge.exe --diagnose
+SeewoWheelBridge.exe --diagnose            # 一直采样，按 Ctrl+C 结束
 SeewoWheelBridge.exe --diagnose --seconds 30
 ```
 
-诊断模式会每 500ms 输出前台窗口、焦点窗口、类名、标题、进程、祖先链和匹配结果，并列出目标进程/标题相关的顶层窗口，同时写入：
+诊断模式会每 500ms 输出：
+
+- 锁文件状态（是否存在、心跳年龄、记录的 bridge PID 是否存活）；
+- AHK PID 是否存活、AHK 日志/脚本的最近更新时间；
+- 前台窗口、焦点窗口、类名、标题、进程、祖先链和匹配结果；
+- 目标进程/标题相关的顶层窗口，以及可见匹配窗口的 owner 关系。
+
+全部输出同时写入：
 
 ```text
 %LOCALAPPDATA%\SeewoWheelBridge\diagnose.log
 ```
+
+AHK 侧也会写日志到 `ahk.log`，记录 `Suspend` 状态切换和每一次“滚轮 → PgUp/PgDn”的映射。把 `bridge.log`、`ahk.log`、`diagnose.log` 一起看，就能区分是 Rust 检测把映射关掉了，还是 AHK 没有收到滚轮事件。
 
 建议先打开墨迹板并点击一下，再运行诊断。重点看：
 
@@ -181,9 +190,11 @@ match_visible_window = true
 ```text
 %LOCALAPPDATA%\SeewoWheelBridge\
 ├── config.ini          # 配置
-├── bridge.log          # 运行日志（超过 2MB 轮转）
+├── bridge.log          # Rust 运行日志（超过 2MB 轮转）
+├── ahk.log             # AHK 侧日志：Suspend 切换、滚轮映射、Send 错误
 ├── diagnose.log        # 诊断输出
 ├── wheel.ahk           # 自动生成的 AHK 脚本
+├── ahk.pid             # 当前 AHK 进程 PID，退出时删除
 └── active.lock         # 运行时锁/心跳文件，退出时删除
 ```
 
