@@ -298,6 +298,7 @@ pub struct AppPaths {
     pub lock: PathBuf,
     pub ahk_log: PathBuf,
     pub ahk_pid: PathBuf,
+    pub bridge_pid: PathBuf,
 }
 
 impl AppPaths {
@@ -321,6 +322,7 @@ impl AppPaths {
             lock: base_dir.join("active.lock"),
             ahk_log: base_dir.join("ahk.log"),
             ahk_pid: base_dir.join("ahk.pid"),
+            bridge_pid: base_dir.join("bridge.pid"),
             base_dir,
         }
     }

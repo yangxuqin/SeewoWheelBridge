@@ -17,9 +17,9 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, EVENT_OBJECT_FOCUS, EVENT_SYSTEM_FOREGROUND, GWLP_USERDATA, GetCursorPos,
-    GetMessageW, GetWindowLongPtrW, HMENU, KillTimer, MENU_ITEM_FLAGS, MF_CHECKED, MF_DISABLED,
-    MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, OBJID_CLIENT, OBJID_WINDOW, PostMessageW,
+    DispatchMessageW, EVENT_OBJECT_FOCUS, EVENT_SYSTEM_FOREGROUND, FindWindowW, GWLP_USERDATA,
+    GetCursorPos, GetMessageW, GetWindowLongPtrW, HMENU, KillTimer, MENU_ITEM_FLAGS, MF_CHECKED,
+    MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, OBJID_CLIENT, OBJID_WINDOW, PostMessageW,
     PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
     TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE,
@@ -501,6 +501,7 @@ impl App {
         RECHECK_PENDING.store(false, Ordering::Release);
 
         let _ = fs::remove_file(&self.paths.lock);
+        let _ = fs::remove_file(&self.paths.bridge_pid);
         self.lock_present = false;
 
         self.ahk.shutdown();
@@ -698,6 +699,32 @@ fn create_hidden_window(
     }
 }
 
+/// True when another SeewoWheelBridge instance already owns the single-instance
+/// mutex. `--diagnose` uses this to decide whether to start the bridge or only
+/// observe the existing instance.
+pub fn bridge_is_running() -> bool {
+    let name = winutil::to_wide(MUTEX_NAME);
+    unsafe {
+        SetLastError(0);
+    }
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    if handle.is_null() {
+        return false;
+    }
+    let already_exists = unsafe { GetLastError() } == 183; // ERROR_ALREADY_EXISTS
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    already_exists
+}
+
+/// HWND of the hidden message window, or null when the app has not created it.
+pub fn hidden_window() -> HWND {
+    let class_name = winutil::to_wide(WINDOW_CLASS);
+    let window_title = winutil::to_wide(WINDOW_TITLE);
+    unsafe { FindWindowW(class_name.as_ptr(), window_title.as_ptr()) }
+}
+
 fn acquire_single_instance() -> Result<Option<HANDLE>, String> {
     let name = winutil::to_wide(MUTEX_NAME);
     unsafe {
@@ -846,6 +873,7 @@ pub fn run(autostart_flag: bool) -> Result<(), String> {
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr as isize);
     }
+    let _ = fs::write(&paths.bridge_pid, std::process::id().to_string());
 
     app.install_hooks();
     app.start_timer();

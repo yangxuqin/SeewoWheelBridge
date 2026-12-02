@@ -61,7 +61,10 @@ AHK 脚本由程序启动时生成。也可以手动验证模板语法：
 - [ ] 打开墨迹板并点击画布，托盘变为“已激活”。
 - [ ] 运行 `SeewoWheelBridge.exe --diagnose --seconds 20`，输出中 `target_active = true`。
 - [ ] 诊断输出中 `title` 为 `MainInkBoardWindow`，`process` 为 `SeewoIwbAssistant.exe`。
+- [ ] 没有托盘实例时运行 `--diagnose`，输出的 `bridge:` 为 started in this process，诊断期间滚轮仍能翻页。
+- [ ] 托盘实例已运行时再运行 `--diagnose`，输出提示 observing the existing instance，不会出现第二份 AHK。
 - [ ] 切换到记事本/浏览器，`target_active = false`，托盘变回“未激活”。
+- [ ] 关闭希沃白板助手后，`ahk.log` 在几十毫秒内出现 `suspend ... lock=missing`，滚轮恢复普通滚动。
 
 如果第 2 项失败，记录诊断输出，调整 `config.ini` 的 `window_title` / `process_name` / `match_class`。
 

@@ -113,6 +113,8 @@ SeewoWheelBridge.exe --diagnose            # 一直采样，按 Ctrl+C 结束
 SeewoWheelBridge.exe --diagnose --seconds 30
 ```
 
+如果当前没有正在运行的托盘实例，`--diagnose` 会在当前进程里同时启动完整的桥接功能（AHK、锁文件、滚轮映射），所以可以直接边诊断边翻页；如果托盘程序已经在运行，则只观察那个实例，不会启动第二份 AHK。
+
 诊断模式会每 500ms 输出：
 
 - 锁文件状态（是否存在、心跳年龄、记录的 bridge PID 是否存活）；
@@ -196,6 +198,7 @@ match_visible_window = true
 ├── ahk.log             # AHK 侧日志：Suspend 切换、滚轮映射、Send 错误
 ├── diagnose.log        # 诊断输出
 ├── wheel.ahk           # 自动生成的 AHK 脚本
+├── bridge.pid          # 当前主程序 PID，退出时删除
 ├── ahk.pid             # 当前 AHK 进程 PID，退出时删除
 └── active.lock         # 运行时锁/心跳文件，退出时删除
 ```

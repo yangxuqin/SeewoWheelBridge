@@ -46,19 +46,29 @@ LogLine(text) {
 
 LockAgeSeconds() {
     global lockFile
+    ; An empty string means "missing/invalid", which must never be treated as
+    ; fresh. Returning -1 here used to make a deleted lock look only 1 second
+    ; old, so AHK stayed active forever after the first activation.
     if (FileExist(lockFile) == "")
-        return -1
+        return ""
     mtime := FileGetTime(lockFile, "M")
     if (mtime == "")
-        return -1
+        return ""
     return DateDiff(A_Now, mtime, "Seconds")
+}
+
+LockAgeText() {
+    age := LockAgeSeconds()
+    return (age == "" ? "missing" : (age . "s"))
 }
 
 LockFresh() {
     age := LockAgeSeconds()
+    if (age == "")
+        return false
     ; Rust refreshes active.lock once per second. A stale timestamp means the
     ; bridge crashed or is blocked, so do not leave a global wheel hook active.
-    return age >= -4 && age <= 4
+    return age >= -1 && age <= 4
 }
 
 BridgeActive() {
@@ -78,7 +88,7 @@ CheckBridge() {
 
     activeNow := LockFresh()
     if (activeNow != wasActive) {
-        LogLine((activeNow ? "activate" : "suspend") . " lockAge=" . LockAgeSeconds() . "s suspended=" . (!activeNow))
+        LogLine((activeNow ? "activate" : "suspend") . " lock=" . LockAgeText() . " suspended=" . (!activeNow))
         Suspend(!activeNow)
         wasActive := activeNow
     }

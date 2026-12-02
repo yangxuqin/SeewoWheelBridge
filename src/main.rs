@@ -5,7 +5,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(windows)]
 use std::time::{Duration, Instant};
 #[cfg(windows)]
+use windows_sys::Win32::Foundation::HWND;
+#[cfg(windows)]
 use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+#[cfg(windows)]
+use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
 
 #[cfg(windows)]
 mod ahk;
@@ -43,22 +47,57 @@ fn main() {
     }
 
     if args.iter().any(|arg| arg == "--diagnose") {
+        let console = winutil::ensure_console();
         let seconds = match parse_seconds(&args) {
             Ok(value) => value,
             Err(err) => {
-                let console = winutil::ensure_console();
                 println!("{err}");
                 winutil::pause_before_close(console);
                 return;
             }
         };
-        if let Err(err) = run_diagnose(seconds) {
+
+        DIAGNOSE_STOP.store(false, Ordering::SeqCst);
+        unsafe {
+            SetConsoleCtrlHandler(Some(diagnose_ctrl_handler), 1);
+        }
+
+        // Diagnose used to be observation-only, which meant the wheel mapping
+        // silently stopped working if the tray app happened to be closed. Start
+        // the bridge in this process when no instance is running; otherwise
+        // just observe the existing instance (it owns AHK and the lock file).
+        let app_thread = if app::bridge_is_running() {
+            println!("SeewoWheelBridge is already running; observing the existing instance.");
+            println!("Wheel mapping is controlled by that instance.\n");
+            None
+        } else {
+            println!("Starting SeewoWheelBridge with diagnostics; wheel mapping is enabled.\n");
+            Some(std::thread::spawn(|| app::run(true)))
+        };
+
+        let app_hwnd = if app_thread.is_some() {
+            wait_for_hidden_window(Duration::from_secs(5))
+        } else {
+            std::ptr::null_mut()
+        };
+
+        let result = run_diagnose(seconds, app_hwnd, app_thread.as_ref());
+
+        if let Some(handle) = app_thread {
+            if !app_hwnd.is_null() && !handle.is_finished() {
+                unsafe {
+                    PostMessageW(app_hwnd, WM_CLOSE, 0, 0);
+                }
+            }
+            let _ = handle.join();
+        }
+
+        if let Err(err) = result {
             logger::error(&err);
-            let console = winutil::ensure_console();
             println!("{err}");
-            winutil::pause_before_close(console);
             winutil::message_box(&err, "SeewoWheelBridge --diagnose");
         }
+        winutil::pause_before_close(console);
         return;
     }
 
@@ -99,13 +138,39 @@ fn format_pid(path: &std::path::Path) -> String {
     }
 }
 
+fn wait_for_hidden_window(timeout: Duration) -> HWND {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        let hwnd = app::hidden_window();
+        if !hwnd.is_null() {
+            return hwnd;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::ptr::null_mut()
+}
+
 /// One compact line per sample, printed before the verbose window report.
 fn diagnose_status(paths: &config::AppPaths, config: &config::Config) -> String {
     let lock_age = config::file_age(&paths.lock);
     let script_age = config::file_age(&paths.script);
+    let bridge =
+        config::read_pid_file(&paths.bridge_pid).or_else(|| config::read_pid_file(&paths.lock));
+    let bridge_text = match bridge {
+        Some(pid) => format!(
+            "{pid}({})",
+            if winutil::process_alive(pid) {
+                "alive"
+            } else {
+                "dead"
+            }
+        ),
+        None => "-".to_string(),
+    };
     let mut status = format!(
-        "[{}] lock: exists={} age={} bridge={} | ahk: pid={} log_age={} | script_age={}",
+        "[{}] bridge: pid={} | lock: exists={} age={} pid={} | ahk: pid={} log_age={} | script_age={}",
         winutil::timestamp(),
+        bridge_text,
         paths.lock.exists(),
         format_age(lock_age),
         format_pid(&paths.lock),
@@ -113,6 +178,13 @@ fn diagnose_status(paths: &config::AppPaths, config: &config::Config) -> String 
         format_age(config::file_age(&paths.ahk_log)),
         format_age(script_age),
     );
+
+    if bridge.is_none() && !app::bridge_is_running() {
+        status.push_str(
+            "\n  warning: no SeewoWheelBridge process is running; wheel mapping is inactive.",
+        );
+        status.push_str("\n           Start SeewoWheelBridge.exe (tray) or run --diagnose again.");
+    }
 
     if detect::find_target(config).is_none() {
         if let Some(hwnd) = detect::visible_target(config) {
@@ -128,13 +200,11 @@ fn diagnose_status(paths: &config::AppPaths, config: &config::Config) -> String 
 }
 
 #[cfg(windows)]
-fn run_diagnose(seconds: Option<u64>) -> Result<(), String> {
-    let console = winutil::ensure_console();
-    DIAGNOSE_STOP.store(false, Ordering::SeqCst);
-    unsafe {
-        SetConsoleCtrlHandler(Some(diagnose_ctrl_handler), 1);
-    }
-
+fn run_diagnose(
+    seconds: Option<u64>,
+    app_hwnd: HWND,
+    app_thread: Option<&std::thread::JoinHandle<Result<(), String>>>,
+) -> Result<(), String> {
     let paths = config::AppPaths::resolve();
     paths
         .ensure_dirs()
@@ -157,6 +227,14 @@ fn run_diagnose(seconds: Option<u64>) -> Result<(), String> {
     println!("diagnose log: {}", paths.diagnose_log.display());
     println!("AHK script:   {}", ahk.script_path().display());
     println!("AHK log:      {}", paths.ahk_log.display());
+    println!(
+        "bridge:       {}",
+        if app_thread.is_some() {
+            "started in this process (wheel mapping active)"
+        } else {
+            "existing instance (wheel mapping controlled by it)"
+        }
+    );
     println!(
         "detect:       title={:?} process={:?} match_title={} match_class={} require_process={} match_visible_window={}",
         config.window_title,
@@ -202,6 +280,12 @@ fn run_diagnose(seconds: Option<u64>) -> Result<(), String> {
                 break;
             }
         }
+        if let Some(handle) = app_thread {
+            if handle.is_finished() {
+                println!("bridge exited; ending diagnostics");
+                break;
+            }
+        }
 
         let status = diagnose_status(&paths, &config);
         let report = detect::diagnose_report(&config);
@@ -209,6 +293,13 @@ fn run_diagnose(seconds: Option<u64>) -> Result<(), String> {
         logger::diagnose(&paths.diagnose_log, &status);
         logger::diagnose(&paths.diagnose_log, &report);
         std::thread::sleep(Duration::from_millis(500));
+    }
+
+    if !app_hwnd.is_null() && app_thread.is_none_or(|handle| !handle.is_finished()) {
+        println!("stopping bridge...");
+        unsafe {
+            PostMessageW(app_hwnd, WM_CLOSE, 0, 0);
+        }
     }
 
     println!(
@@ -222,7 +313,6 @@ fn run_diagnose(seconds: Option<u64>) -> Result<(), String> {
             started.elapsed().as_secs_f64()
         ),
     );
-    winutil::pause_before_close(console);
     Ok(())
 }
 
@@ -259,7 +349,8 @@ The program runs in the notification area and uses AutoHotkey v2 for key injecti
 Usage:
   SeewoWheelBridge.exe                 Run the tray application
   SeewoWheelBridge.exe --autostart     Run silently when started by Windows
-  SeewoWheelBridge.exe --diagnose      Run diagnostics until Ctrl+C (500 ms samples)
+  SeewoWheelBridge.exe --diagnose      Run with diagnostics until Ctrl+C
+                                       (starts the bridge if no instance is running)
   SeewoWheelBridge.exe --diagnose --seconds 30
   SeewoWheelBridge.exe --version
   SeewoWheelBridge.exe --help
